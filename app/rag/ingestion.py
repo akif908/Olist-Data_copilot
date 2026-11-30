@@ -18,13 +18,15 @@ from pathlib import Path
 import chromadb
 
 from app.agent.sql_generator import KnowledgeBase
-from app.config import PROJECT_ROOT
+from app.config import ACTIVE_RAG_COLLECTION, PROJECT_ROOT
 from app.rag.chunking import Chunk, build_chunks
 from app.rag.embedding_factory import create_embedding_service
 from app.rag.embeddings import EmbeddingService
 
 CHROMA_DIR = PROJECT_ROOT / "chroma_db"
-COLLECTION_NAME = "olist_knowledge"
+COLLECTION_NAME = "olist_knowledge"  # existing index, preserved until evaluation
+# Additive Gemini index. Never reset/delete COLLECTION_NAME during this migration.
+GEMINI_COLLECTION_NAME = "olist_knowledge_gemini_v1"
 
 
 class IngestionError(Exception):
@@ -55,7 +57,7 @@ def ingest(
     kb: KnowledgeBase | None = None,
     embedding_service: EmbeddingService | None = None,
     persist_dir: Path = CHROMA_DIR,
-    collection_name: str = COLLECTION_NAME,
+    collection_name: str = ACTIVE_RAG_COLLECTION,
     reset: bool = False,
 ) -> IngestionResult:
     """Build/refresh the persisted vector index. Idempotent for the same model.
@@ -71,7 +73,7 @@ def ingest(
         raise IngestionError("knowledge base produced no chunks")
 
     texts = [c.text for c in chunks]
-    vectors = svc.embed(texts)  # also discovers the real dimension
+    vectors = svc.embed(texts, purpose="document")  # also discovers the real dimension
     if len(vectors) != len(chunks):
         raise IngestionError("embedding count does not match chunk count")
     dimension = svc.dimension

@@ -156,6 +156,7 @@ class AuditRecord:
     max_rows: int | None = None
     error_code: str | None = None
     error_message: str | None = None   # already sanitized
+    model: str | None = None           # provider/model metadata (never a secret)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, default=str)
@@ -213,6 +214,35 @@ def audit_validation(
         sql_fingerprint=sql_fingerprint(redacted),
         sql_redacted=redacted,
         tables=tuple(tables),
+        error_code=error_code,
+        error_message=sanitize_error(error_message),
+    ))
+
+
+def audit_generation(
+    *,
+    question: str,
+    status: str,
+    model: str | None = None,
+    tables: tuple[str, ...] = (),
+    sql: str | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> AuditRecord:
+    """Record a generation/retrieval outcome.
+
+    The question text is deliberately NOT logged (user content never reaches the
+    audit sink); ``model`` is provider/model metadata, never a secret.
+    """
+    redacted = sanitize_text(redact_sql_literals(sql)) if sql else ""
+    return _emit(AuditRecord(
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        event="generation",
+        status=status,
+        sql_fingerprint=sql_fingerprint(redacted) if redacted else "",
+        sql_redacted=redacted,
+        tables=tuple(tables),
+        model=model,
         error_code=error_code,
         error_message=sanitize_error(error_message),
     ))

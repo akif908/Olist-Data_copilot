@@ -16,7 +16,7 @@ from pathlib import Path
 
 import chromadb
 
-from app.config import PROJECT_ROOT
+from app.config import ACTIVE_RAG_COLLECTION, PROJECT_ROOT
 from app.rag.embedding_factory import create_embedding_service
 from app.rag.embeddings import EmbeddingService
 from app.rag.ingestion import CHROMA_DIR, COLLECTION_NAME
@@ -52,7 +52,7 @@ class Retriever:
         self,
         embedding_service: EmbeddingService | None = None,
         persist_dir: Path = CHROMA_DIR,
-        collection_name: str = COLLECTION_NAME,
+        collection_name: str = ACTIVE_RAG_COLLECTION,
     ) -> None:
         self._svc = embedding_service or create_embedding_service()
         self._persist_dir = Path(persist_dir)
@@ -70,6 +70,7 @@ class Retriever:
 
         em = self._col.metadata or {}
         stored_model = em.get("embedding_model")
+        self._stored_dimension = em.get("embedding_dimension")
         if stored_model and stored_model != self._svc.name:
             raise RetrievalError(
                 f"Index '{collection_name}' was built with model '{stored_model}' "
@@ -103,7 +104,14 @@ class Retriever:
             raise RetrievalError("k must be >= 1")
         if not question.strip():
             raise RetrievalError("question must not be empty")
-        query_vec = self._svc.embed_one(question)
+        query_vec = self._svc.embed_one(question, purpose="query")
+        if self._stored_dimension is not None and int(self._stored_dimension) != len(query_vec):
+            raise RetrievalError(
+                f"Index '{self._collection_name}' was built with dimension "
+                f"{self._stored_dimension} but the configured embedding model "
+                f"'{self._svc.name}' returns dimension {len(query_vec)}. "
+                "Re-ingest with the matching model/dimension — no silent switch."
+            )
         res = self._col.query(
             query_embeddings=[query_vec],
             n_results=min(k, self.count()),

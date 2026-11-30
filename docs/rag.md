@@ -18,11 +18,12 @@ sufficient — Phases 5+ validate and safely execute the SQL.
 question
    │
    ▼
-EmbeddingService.embed_one(question)        ← OpenRouter (or local baseline)
-   │  query vector (2048-dim)
+EmbeddingService.embed_one(question, purpose="query")   ← Gemini embeddings only
+   │  query vector (768-dim, L2 normalized)
    ▼
 Retriever.retrieve(question, k)
-   │  cosine similarity over ChromaDB collection "olist_knowledge"
+   │  cosine similarity over active ChromaDB collection
+   │  (default "olist_knowledge_gemini_v1"; "olist_knowledge" preserved for rollback)
    ▼
 top-k RetrievedChunk (text + type + source_id + tables + metrics + score)
    │
@@ -38,8 +39,9 @@ LLMService.generate(...) → JSON → anti-fabrication validation → SQLGenerat
 
 | Module | Responsibility |
 |---|---|
-| `embeddings.py` | `EmbeddingService` interface; `OpenRouterEmbeddingService`; optional `LocalSentenceTransformerEmbedding` baseline |
-| `embedding_factory.py` | `create_embedding_service(settings)` — the only place that knows the providers |
+| `embeddings.py` | `EmbeddingService` interface (with document/query purpose) and legacy provider classes |
+| `gemini.py` | `GeminiEmbeddingService` — the only hosted embedding implementation used |
+| `embedding_factory.py` | `create_embedding_service(settings)` — Gemini only; OpenRouter/local explicitly rejected, no fallback |
 | `chunking.py` | `build_chunks(kb)` — split the knowledge base into 31 retrievable units |
 | `ingestion.py` | `ingest(...)` — embed chunks, persist to ChromaDB, guard against model switches |
 | `retriever.py` | `Retriever.retrieve(...)` — read-only semantic search with inspectable, scored sources |
@@ -49,10 +51,41 @@ retriever=None, k=8)`. With `retriever=None` the Phase 3 full-knowledge path is
 byte-for-byte unchanged; `SQLGenerationResult` gained a defaulted
 `retrieved_sources` field. No Phase 1–3 behavior was modified.
 
-## Embedding provider — verified empirically
+## Provider migration (Groq LLM + Gemini embeddings)
 
-The user selected `nvidia/nemotron-3-embed-1b:free` via OpenRouter. Before building
-on it, the real API was probed (not assumed):
+Per the user's instruction, OpenRouter is being replaced: **Groq** is used only for
+LLM generation and **Google Gemini** only for embeddings. All inference is hosted;
+there is no local model and no automatic provider fallback. The configured model
+is never silently swapped.
+
+Gemini embedding facts verified from the official documentation:
+
+- `gemini-embedding-001` is stable and text-only; input limit 2,048 tokens. Our
+  largest of the 31 chunks is 1,634 characters (~450 tokens), so no re-chunking
+  is needed.
+- REST endpoint: `POST https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents`,
+  key in the `x-goog-api-key` header; request items carry `taskType` and
+  `output_dimensionality`.
+- Retrieval uses `RETRIEVAL_DOCUMENT` for ingested chunks and `RETRIEVAL_QUERY`
+  for questions. `output_dimensionality=768`; Google requires manual L2
+  normalization for truncated `-001` embeddings, performed in the service.
+- Pricing lists "Free of charge" on the free tier; exact per-project quota is
+  shown in AI Studio, not published in the docs.
+
+Migration safety: the existing `olist_knowledge` collection in `chroma_db/` is
+preserved unchanged as a rollback artifact. The new Gemini index uses the
+separate, versioned collection `olist_knowledge_gemini_v1`. Retrieval was
+evaluated on all 16 paraphrased questions before switching; see
+`rag_evaluation_gemini.md`. Cutover is configuration-only: `app/config.py` sets
+`ACTIVE_RAG_COLLECTION` from `RAG_COLLECTION` in `.env`, defaulting to
+`olist_knowledge_gemini_v1`. `Retriever`, `ingest_knowledge.py` and
+`verify_rag_persistence.py` all default to this active collection. To roll back,
+set `RAG_COLLECTION=olist_knowledge` — no collection is deleted or reset.
+
+### Historical provider information (pre-migration)
+
+The user previously selected `nvidia/nemotron-3-embed-1b:free` via OpenRouter.
+Before building on it, the real API was probed (not assumed):
 
 - The model is **absent from the `/models` catalog**, yet `POST
   https://openrouter.ai/api/v1/embeddings` returns **HTTP 200** — catalog absence
@@ -80,19 +113,17 @@ are covered by mocked unit tests (`tests/test_rag.py`) and live tests
 - The `Retriever` refuses to query an index whose stored model differs from the
   configured embedding model (`RetrievalError`).
 
-### Rate limits and failures
+### Rate limits and failures (current provider)
 
-Free endpoints are rate-limited. `OpenRouterEmbeddingService` retries transient
-`429`, `5xx`, and transport errors with exponential backoff (2s → 4s → 8s → 16s,
-capped), honouring a `Retry-After` header when present. Non-retryable `4xx`
-(e.g. 400/401/404) fail fast. All error messages are sanitized — the API key never
-appears in logs or exceptions. `trust_env=False` avoids a Windows `NO_PROXY`
-parsing crash (same fix as the Phase 3 chat service).
+`GeminiEmbeddingService` retries transient `429`, `5xx`, and transport failures
+with exponential backoff (2s → 4s → 8s → 16s, capped at 60s) and honours a
+`Retry-After` header. Non-retryable `4xx` (400/401/404) fail fast, with no model
+or provider fallback. Error messages are sanitized (the API key is never
+logged). `trust_env=False` avoids a Windows `NO_PROXY` parsing crash.
 
-> Observed in practice: after heavy development use, the OpenRouter free daily
-> quota was exhausted (`429: free-models-per-day`). The service retried with
-> backoff and then raised a clean, sanitized rate-limit error — exactly the
-> intended behavior. Live tests are quota-gated and pass when quota is available.
+Historical note: the old OpenRouter free endpoint hit HTTP 410 (embedding model
+end-of-life, 2026-11-23) and HTTP 429 (daily quota) before the migration — see
+`docs/security_executor.md` for exact evidence.
 
 ## Chunking strategy
 
@@ -126,22 +157,17 @@ is idempotent for the same model (upsert by chunk id) and prunes stale ids.
 ## Configuration
 
 ```ini
-EMBEDDING_PROVIDER=openrouter
-OPENROUTER_EMBEDDING_MODEL=nvidia/nemotron-3-embed-1b:free
-# API key/base URL fall back to OPENROUTER_API_KEY / OPENROUTER_BASE_URL.
-# Optional dedicated overrides:
-# OPENROUTER_EMBEDDING_API_KEY=
-# OPENROUTER_EMBEDDING_BASE_URL=
+EMBEDDING_PROVIDER=gemini
+GEMINI_API_KEY=...            # .env only; never committed
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+# Output dimension 768 and task-aware document/query embeddings are built in.
+# Optional overrides:
+# GEMINI_EMBEDDING_API_KEY=   # defaults to GEMINI_API_KEY
+# GEMINI_EMBEDDING_BASE_URL=  # defaults to https://generativelanguage.googleapis.com/v1beta
 ```
 
-Optional local baseline (comparison only, never a production fallback):
-
-```ini
-EMBEDDING_PROVIDER=local
-LOCAL_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
-```
-
-Install it with `pip install -r requirements-baseline.txt` (pulls torch).
+OpenRouter, local sentence-transformers, and all automatic fallbacks are not
+supported by the factory.
 
 ## Evaluation
 
@@ -150,6 +176,8 @@ questions (`knowledge_base/eval/retrieval_questions.json`) against each provider
 ingesting identical chunks into separate eval collections. Metrics: Recall@K,
 Hit@K, MRR. Full results: `docs/rag_evaluation.md`.
 
+Historical evaluation (before the Groq/Gemini migration; **not** a Gemini result):
+
 | Provider | Model | Dim | Recall@1 | Recall@3 | Recall@5 | Hit@3 | MRR |
 |---|---|---:|---:|---:|---:|---:|---:|
 | OpenRouter | `nvidia/nemotron-3-embed-1b:free` | 2048 | 53.1% | 84.4% | 90.6% | 100% | 0.969 |
@@ -157,8 +185,8 @@ Hit@K, MRR. Full results: `docs/rag_evaluation.md`.
 
 **Reading the results.** Both providers find at least one relevant chunk in the
 top-3 for every question (Hit@3 = 100%). OpenRouter ranks the first relevant chunk
-higher more often (Recall@1 53.1% vs 46.9%; MRR 0.969 vs 0.906), so it is the
-better primary choice. The three Recall@5 = 50% cases are multi-chunk schema/join
+higher more often (Recall@1 53.1% vs 46.9%; MRR 0.969 vs 0.906) in that historical
+comparison. The three Recall@5 = 50% cases are multi-chunk schema/join
 questions where a *secondary* table chunk fell outside the top-5 — the answering
 example was still retrieved. The local baseline is a viable offline fallback but
 slightly weaker at ranking; it is used only for comparison.
@@ -188,6 +216,8 @@ retrieved the AOV example + metric, generated the documented SQL, and executed t
 
 - Retrieval is semantic only (no hybrid keyword/BM25 or reranking yet); a secondary
   table chunk can miss the top-k for broad schema questions.
-- The free OpenRouter tier has a daily request quota; heavy use can exhaust it.
+- The old OpenRouter free tier had a daily request quota (now superseded).
+- Gemini's exact free-tier quota is shown per project in AI Studio; the service
+  retries rate limits but never switches providers.
 - Safe SQL validation/execution (Phase 5), error correction with re-retrieval
   (Phase 6), and a full benchmark (Phase 8) build on this layer.

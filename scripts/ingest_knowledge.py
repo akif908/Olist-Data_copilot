@@ -5,27 +5,26 @@ in ChromaDB under chroma_db/. The embedding model is taken from configuration
 (EMBEDDING_PROVIDER / <PROVIDER>_EMBEDDING_MODEL); it is never silently swapped.
 
 Usage:
-    python -m scripts.ingest_knowledge                 # idempotent refresh
-    python -m scripts.ingest_knowledge --reset         # rebuild from scratch
-    python -m scripts.ingest_knowledge --provider local --collection olist_knowledge_local
+    python -m scripts.ingest_knowledge                 # idempotent refresh (Gemini)
+    python -m scripts.ingest_knowledge --collection olist_knowledge_gemini_v1
 """
 from __future__ import annotations
 
 import argparse
 
-from app.config import EmbeddingSettings
+from app.config import ACTIVE_RAG_COLLECTION, EmbeddingSettings
 from app.rag.embedding_factory import create_embedding_service
 from app.rag.embeddings import EmbeddingError
-from app.rag.ingestion import CHROMA_DIR, COLLECTION_NAME, IngestionError, ingest
+from app.rag.ingestion import CHROMA_DIR, IngestionError, ingest
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reset", action="store_true",
                         help="delete and rebuild the collection (required to switch models)")
-    parser.add_argument("--provider", help="override EMBEDDING_PROVIDER (openrouter|local)")
+    parser.add_argument("--provider", help="override EMBEDDING_PROVIDER (gemini only)")
     parser.add_argument("--model", help="override the embedding model id")
-    parser.add_argument("--collection", default=COLLECTION_NAME)
+    parser.add_argument("--collection", default=ACTIVE_RAG_COLLECTION)
     parser.add_argument("--persist-dir", default=str(CHROMA_DIR))
     args = parser.parse_args()
 

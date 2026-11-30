@@ -1,12 +1,12 @@
 """Phase 3 tests with a fake LLM and mocked HTTP — no network, no API key.
 
 Covers: provider factory, config, JSON parsing, SQL-generation validation
-(anti-fabrication, unsupported questions), and OpenRouter transport behavior.
+(anti-fabrication, unsupported questions). Provider-specific Groq transport
+behavior is covered in tests/test_groq.py.
 """
 from __future__ import annotations
 
 import json
-from unittest.mock import Mock
 
 import pytest
 
@@ -19,7 +19,7 @@ from app.agent.sql_generator import (
 )
 from app.config import LLMSettings
 from app.llm.base import LLMError, LLMResult, LLMService
-from app.llm.openrouter import OpenRouterService
+from app.llm.groq import GroqService
 from app.llm.provider_factory import create_llm_service
 
 
@@ -56,29 +56,29 @@ def kb() -> KnowledgeBase:
 # --- Config & factory --------------------------------------------------------
 
 def test_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setenv("OPENROUTER_MODEL", "some/model:free")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
     s = LLMSettings.from_env()
-    assert s.provider == "openrouter"
+    assert s.provider == "groq"
     assert s.api_key == "test-key"
-    assert s.model == "some/model:free"
+    assert s.model == "openai/gpt-oss-120b"
 
 
-def test_factory_creates_openrouter() -> None:
-    svc = create_llm_service(LLMSettings("openrouter", "k", "", ""))
-    assert isinstance(svc, OpenRouterService)
-    assert svc.model == "cohere/north-mini-code:free"  # default
+def test_factory_creates_groq() -> None:
+    svc = create_llm_service(LLMSettings("groq", "k", "", ""))
+    assert isinstance(svc, GroqService)
+    assert svc.model == "openai/gpt-oss-120b"
 
 
 def test_factory_rejects_unknown_provider() -> None:
     with pytest.raises(LLMError, match="Unsupported LLM_PROVIDER"):
-        create_llm_service(LLMSettings("nosuchprovider", "k", "m", ""))
+        create_llm_service(LLMSettings("openrouter", "k", "m", ""))
 
 
-def test_openrouter_requires_key() -> None:
-    with pytest.raises(LLMError, match="OPENROUTER_API_KEY"):
-        OpenRouterService(api_key="")
+def test_groq_requires_key() -> None:
+    with pytest.raises(LLMError, match="GROQ_API_KEY"):
+        GroqService(api_key="")
 
 
 # --- JSON parsing ------------------------------------------------------------
@@ -162,48 +162,4 @@ def test_unanswerable_without_reason_rejected(kb: KnowledgeBase) -> None:
         generate_sql("???", FakeLLM(bad), kb)
 
 
-# --- OpenRouter transport (mocked HTTP) --------------------------------------
-
-def _response(status: int, body: dict) -> Mock:
-    resp = Mock()
-    resp.status_code = status
-    resp.json.return_value = body
-    resp.text = json.dumps(body)
-    return resp
-
-
-def test_transport_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    body = {"choices": [{"message": {"content": "hello"}}],
-            "model": "cohere/north-mini-code:free",
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
-    post = Mock(return_value=_response(200, body))
-    monkeypatch.setattr("app.llm.openrouter.httpx.post", post)
-    svc = OpenRouterService(api_key="secret-key")
-    result = svc.generate("hi", system="be nice")
-    assert result.text == "hello"
-    assert result.prompt_tokens == 10
-    # key travels in the header, never in the payload
-    _, kwargs = post.call_args
-    assert kwargs["headers"]["Authorization"] == "Bearer secret-key"
-    assert "secret-key" not in json.dumps(kwargs["json"])
-    assert kwargs["json"]["messages"][0] == {"role": "system", "content": "be nice"}
-
-
-def test_transport_error_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Mock(return_value=_response(401, {"error": {"message": "Invalid key"}}))
-    monkeypatch.setattr("app.llm.openrouter.httpx.post", post)
-    svc = OpenRouterService(api_key="secret-key")
-    with pytest.raises(LLMError) as excinfo:
-        svc.generate("hi")
-    assert "401" in str(excinfo.value)
-    assert "secret-key" not in str(excinfo.value)
-
-
-def test_transport_retries_on_429(monkeypatch: pytest.MonkeyPatch) -> None:
-    ok = _response(200, {"choices": [{"message": {"content": "ok"}}]})
-    post = Mock(side_effect=[_response(429, {"error": {"message": "slow down"}}), ok])
-    monkeypatch.setattr("app.llm.openrouter.httpx.post", post)
-    monkeypatch.setattr("app.llm.openrouter.time.sleep", lambda s: None)
-    result = OpenRouterService(api_key="k").generate("hi")
-    assert result.text == "ok"
-    assert post.call_count == 2
+# --- Provider transport is covered in tests/test_groq.py (mocked HTTP) ---------

@@ -1,7 +1,7 @@
 """Phase 4 tests — RAG embeddings, chunking, ingestion, retrieval, integration.
 
 All tests here run offline: a deterministic FakeEmbedding plus mocked httpx for
-the OpenRouter transport. Live API verification lives in test_rag_live.py.
+the Gemini transport. Live API verification lives in test_rag_live.py.
 """
 from __future__ import annotations
 
@@ -27,11 +27,8 @@ from app.rag.chunking import (
     build_chunks,
 )
 from app.rag.embedding_factory import create_embedding_service
-from app.rag.embeddings import (
-    EmbeddingError,
-    EmbeddingService,
-    OpenRouterEmbeddingService,
-)
+from app.rag.embeddings import EmbeddingError, EmbeddingService
+from app.rag.gemini import DEFAULT_MODEL, GeminiEmbeddingService
 from app.rag.ingestion import IngestionError, ingest
 from app.rag.retriever import RetrievalError, Retriever, retrieved_context
 
@@ -53,7 +50,13 @@ class FakeEmbedding(EmbeddingService):
     def dimension(self) -> int:
         return self._dimension
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        purpose: str | None = None,
+    ) -> list[list[float]]:
+        del purpose
         return [self._vec(t) for t in texts]
 
     def _vec(self, text: str) -> list[float]:
@@ -84,28 +87,39 @@ def kb() -> KnowledgeBase:
 # --- Config & factory --------------------------------------------------------
 
 def test_embedding_settings_reuse_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EMBEDDING_PROVIDER", "openrouter")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
-    monkeypatch.setenv("OPENROUTER_EMBEDDING_MODEL", "nvidia/nemotron-3-embed-1b:free")
-    monkeypatch.delenv("OPENROUTER_EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "shared-key")
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.delenv("GEMINI_EMBEDDING_API_KEY", raising=False)
     s = EmbeddingSettings.from_env()
-    assert s.provider == "openrouter"
-    assert s.api_key == "shared-key"  # reused from the LLM key
-    assert s.model == "nvidia/nemotron-3-embed-1b:free"
+    assert s.provider == "gemini"
+    assert s.api_key == "shared-key"  # reused from the provider key
+    assert s.model == "gemini-embedding-001"
 
 
 def test_embedding_settings_dedicated_key_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EMBEDDING_PROVIDER", "openrouter")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
-    monkeypatch.setenv("OPENROUTER_EMBEDDING_API_KEY", "embed-key")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "shared-key")
+    monkeypatch.setenv("GEMINI_EMBEDDING_API_KEY", "embed-key")
     s = EmbeddingSettings.from_env()
     assert s.api_key == "embed-key"
 
 
-def test_factory_openrouter() -> None:
-    svc = create_embedding_service(EmbeddingSettings("openrouter", "k", "", ""))
-    assert isinstance(svc, OpenRouterEmbeddingService)
-    assert svc.name == "nvidia/nemotron-3-embed-1b:free"  # default, not swapped
+def test_default_embedding_provider_is_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    assert EmbeddingSettings.from_env().provider == "gemini"
+
+
+def test_factory_gemini() -> None:
+    svc = create_embedding_service(EmbeddingSettings("gemini", "k", "", ""))
+    assert isinstance(svc, GeminiEmbeddingService)
+    assert svc.name == "gemini-embedding-001"  # default, not swapped
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "local", "sentence-transformers"])
+def test_factory_rejects_non_gemini_providers(provider: str) -> None:
+    with pytest.raises(EmbeddingError, match="no fallback"):
+        create_embedding_service(EmbeddingSettings(provider, "k", "m", ""))
 
 
 def test_factory_unknown_provider() -> None:
@@ -113,9 +127,9 @@ def test_factory_unknown_provider() -> None:
         create_embedding_service(EmbeddingSettings("nosuch", "k", "m", ""))
 
 
-def test_openrouter_requires_key() -> None:
-    with pytest.raises(EmbeddingError, match="OPENROUTER_API_KEY"):
-        OpenRouterEmbeddingService(api_key="")
+def test_gemini_requires_key() -> None:
+    with pytest.raises(EmbeddingError, match="GEMINI_API_KEY"):
+        GeminiEmbeddingService(api_key="")
 
 
 # --- Chunking ----------------------------------------------------------------
@@ -170,79 +184,106 @@ def test_metadata_is_scalar_csv(kb: KnowledgeBase) -> None:
     assert "," in multi.to_metadata()["tables"]
 
 
-# --- OpenRouter embedding transport (mocked HTTP) ----------------------------
+# --- Gemini embedding transport (mocked HTTP) --------------------------------
 
-def _emb_response(status: int, vectors: list[list[float]], model: str = "m") -> Mock:
-    body = {
-        "object": "list",
-        "data": [{"embedding": v, "index": i} for i, v in enumerate(vectors)],
-        "model": model,
-        "usage": {"prompt_tokens": 1, "total_tokens": 1},
-    }
-    resp = Mock()
-    resp.status_code = status
+def _gem_response(status: int, vectors: list[list[float]]) -> Mock:
+    body = {"embeddings": [{"values": v} for v in vectors]}
+    resp = Mock(status_code=status, headers={})
     resp.json.return_value = body
     resp.text = json.dumps(body)
-    resp.headers = {}
     return resp
 
 
-def test_embed_preserves_order_via_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    # API returns items out of order; embed() must sort by index.
-    body = {"data": [{"embedding": [0.0, 1.0], "index": 1},
-                     {"embedding": [1.0, 0.0], "index": 0}]}
-    resp = Mock(status_code=200, headers={})
-    resp.json.return_value = body
-    resp.text = json.dumps(body)
-    post = Mock(return_value=resp)
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k", model="my-model")
-    out = svc.embed(["a", "b"])
-    assert out == [[1.0, 0.0], [0.0, 1.0]]
-    assert svc.dimension == 2
-    # model used verbatim — no silent switch
-    assert post.call_args.kwargs["json"]["model"] == "my-model"
+def test_gemini_success_task_types_and_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock(return_value=_gem_response(200, [[3.0, 4.0] + [0.0] * 766]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="secret-key")
+    out = svc.embed(["orders table"], purpose="document")
+    assert out == [[0.6, 0.8] + [0.0] * 766]  # L2 normalization
+    assert svc.dimension == 768
+    _, kwargs = post.call_args
+    assert kwargs["headers"]["x-goog-api-key"] == "secret-key"
+    assert "secret-key" not in json.dumps(kwargs["json"])
+    assert "secret-key" not in post.call_args.args[0]
+    req = kwargs["json"]["requests"][0]
+    assert req["model"] == "models/gemini-embedding-001"
+    assert req["taskType"] == "RETRIEVAL_DOCUMENT"
+    assert req["output_dimensionality"] == 768
+    assert kwargs["trust_env"] is False
+    assert post.call_args.args[0].endswith("/models/gemini-embedding-001:batchEmbedContents")
+
+
+def test_gemini_query_task_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock(return_value=_gem_response(200, [[1.0] + [0.0] * 127]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    GeminiEmbeddingService(api_key="k", output_dimensionality=128).embed_one("question", purpose="query")
+    assert post.call_args.kwargs["json"]["requests"][0]["taskType"] == "RETRIEVAL_QUERY"
+
+
+def test_embedding_model_used_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock(return_value=_gem_response(200, [[1.0] + [0.0] * 127]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    GeminiEmbeddingService(api_key="k", model="models/gemini-embedding-001",
+                           output_dimensionality=128).embed(["a"])
+    assert post.call_args.args[0].endswith("/models/gemini-embedding-001:batchEmbedContents")
+    assert post.call_args.kwargs["json"]["requests"][0]["model"] == "models/gemini-embedding-001"
 
 
 def test_embed_empty_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     post = Mock()
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k")
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k")
     assert svc.embed([]) == []
     post.assert_not_called()
 
 
 def test_embed_batches(monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Mock(side_effect=lambda *a, **k: _emb_response(200, [[1.0, 0.0]]))
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k", batch_size=1)
+    post = Mock(side_effect=lambda *a, **k: _gem_response(200, [[1.0] + [0.0] * 127]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k", batch_size=1, output_dimensionality=128)
     out = svc.embed(["a", "b", "c"])
     assert len(out) == 3
     assert post.call_count == 3
 
 
 def test_dimension_discovered_by_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Mock(return_value=_emb_response(200, [[0.1, 0.2, 0.3, 0.4]]))
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k")
+    post = Mock(return_value=_gem_response(200, [[0.1, 0.2, 0.3, 0.4]]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k", output_dimensionality=None)
     assert svc.dimension == 4  # discovered, not assumed
     assert post.call_count == 1
 
 
 def test_count_mismatch_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Mock(return_value=_emb_response(200, [[1.0, 0.0]]))  # 1 vec for 2 inputs
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k")
+    post = Mock(return_value=_gem_response(200, [[1.0, 0.0]]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k")
     with pytest.raises(EmbeddingError, match="embeddings for"):
         svc.embed(["a", "b"])
 
 
 def test_inconsistent_dimensions_raise(monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Mock(return_value=_emb_response(200, [[1.0, 0.0], [1.0, 0.0, 0.0]]))
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k")
+    post = Mock(return_value=_gem_response(200, [[1.0, 0.0], [1.0, 0.0, 0.0]]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k")
     with pytest.raises(EmbeddingError, match="inconsistent"):
         svc.embed(["a", "b"])
+
+
+def test_requested_dimension_mismatch_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock(return_value=_gem_response(200, [[1.0, 0.0]]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k", output_dimensionality=768)
+    with pytest.raises(EmbeddingError, match="requested 768"):
+        svc.embed(["a"])
+
+
+def test_zero_norm_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock(return_value=_gem_response(200, [[0.0] * 128]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k", output_dimensionality=128)
+    with pytest.raises(EmbeddingError, match="zero-norm"):
+        svc.embed(["a"])
 
 
 def test_error_sanitized_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,8 +291,8 @@ def test_error_sanitized_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
     resp.json.return_value = {"error": {"message": "Invalid key"}}
     resp.text = "Invalid key"
     post = Mock(return_value=resp)
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="secret-key")
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="secret-key")
     with pytest.raises(EmbeddingError) as exc:
         svc.embed(["a"])
     assert "401" in str(exc.value)
@@ -259,22 +300,22 @@ def test_error_sanitized_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_retries_on_429_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    ok = _emb_response(200, [[1.0, 0.0]])
-    post = Mock(side_effect=[_emb_response(429, [[0.0]]), ok])
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    monkeypatch.setattr("app.rag.embeddings.time.sleep", lambda s: None)
-    svc = OpenRouterEmbeddingService(api_key="k")
-    assert svc.embed(["a"]) == [[1.0, 0.0]]
+    ok = _gem_response(200, [[1.0] + [0.0] * 127])
+    post = Mock(side_effect=[_gem_response(429, [[0.0]]), ok])
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    monkeypatch.setattr("app.rag.gemini.time.sleep", lambda s: None)
+    svc = GeminiEmbeddingService(api_key="k", output_dimensionality=128)
+    assert svc.embed(["a"]) == [[1.0] + [0.0] * 127]
     assert post.call_count == 2
 
 
 def test_retries_on_500(monkeypatch: pytest.MonkeyPatch) -> None:
-    ok = _emb_response(200, [[1.0, 0.0]])
-    post = Mock(side_effect=[_emb_response(503, [[0.0]]), ok])
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    monkeypatch.setattr("app.rag.embeddings.time.sleep", lambda s: None)
-    svc = OpenRouterEmbeddingService(api_key="k")
-    assert svc.embed(["a"]) == [[1.0, 0.0]]
+    ok = _gem_response(200, [[1.0] + [0.0] * 127])
+    post = Mock(side_effect=[_gem_response(503, [[0.0]]), ok])
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    monkeypatch.setattr("app.rag.gemini.time.sleep", lambda s: None)
+    svc = GeminiEmbeddingService(api_key="k", output_dimensionality=128)
+    assert svc.embed(["a"]) == [[1.0] + [0.0] * 127]
     assert post.call_count == 2
 
 
@@ -283,8 +324,8 @@ def test_no_retry_on_400(monkeypatch: pytest.MonkeyPatch) -> None:
     resp.json.return_value = {"error": {"message": "bad model"}}
     resp.text = "bad model"
     post = Mock(return_value=resp)
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    svc = OpenRouterEmbeddingService(api_key="k")
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k")
     with pytest.raises(EmbeddingError, match="400"):
         svc.embed(["a"])
     assert post.call_count == 1  # config error: no retry, no fallback
@@ -293,11 +334,31 @@ def test_no_retry_on_400(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_transport_failure_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
     post = Mock(side_effect=httpx.ConnectError("boom"))
-    monkeypatch.setattr("app.rag.embeddings.httpx.post", post)
-    monkeypatch.setattr("app.rag.embeddings.time.sleep", lambda s: None)
-    svc = OpenRouterEmbeddingService(api_key="k", max_retries=2)
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    monkeypatch.setattr("app.rag.gemini.time.sleep", lambda s: None)
+    svc = GeminiEmbeddingService(api_key="k", max_retries=2)
     with pytest.raises(EmbeddingError, match="request failed"):
         svc.embed(["a"])
+
+
+def test_invalid_purpose_raises_without_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock()
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    svc = GeminiEmbeddingService(api_key="k")
+    with pytest.raises(EmbeddingError, match="no fallback"):
+        svc.embed(["a"], purpose="something-else")
+    post.assert_not_called()
+
+
+def test_embedding_2_uses_task_prefix_not_task_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock(return_value=_gem_response(200, [[1.0] + [0.0] * 127]))
+    monkeypatch.setattr("app.rag.gemini.httpx.post", post)
+    GeminiEmbeddingService(api_key="k", model="gemini-embedding-2",
+                           output_dimensionality=128).embed(
+        ["orders table"], purpose="document")
+    req = post.call_args.kwargs["json"]["requests"][0]
+    assert "taskType" not in req
+    assert req["content"]["parts"][0]["text"] == "title: none | text: orders table"
 
 
 # --- Ingestion & persistence (fake embeddings, temp dir) ---------------------
@@ -378,6 +439,14 @@ def test_retrieve_model_mismatch_raises(kb: KnowledgeBase, tmp_path) -> None:
            collection_name="test_kb", reset=True)
     with pytest.raises(RetrievalError, match="no silent switch"):
         Retriever(FakeEmbedding(name="model-b"), persist_dir=tmp_path, collection_name="test_kb")
+
+
+def test_retrieve_dimension_mismatch_raises(kb: KnowledgeBase, tmp_path) -> None:
+    ingest(kb, FakeEmbedding(dimension=16), persist_dir=tmp_path,
+           collection_name="test_kb", reset=True)
+    with pytest.raises(RetrievalError, match="dimension"):
+        Retriever(FakeEmbedding(dimension=8), persist_dir=tmp_path,
+                  collection_name="test_kb").retrieve("orders", k=1)
 
 
 def test_retrieve_missing_collection_raises(tmp_path) -> None:

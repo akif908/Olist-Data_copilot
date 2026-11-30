@@ -15,6 +15,11 @@ DATA_DIR = PROJECT_ROOT / "data"
 
 load_dotenv(PROJECT_ROOT / ".env")
 
+# Active RAG collection. The original OpenRouter index (olist_knowledge) is kept
+# unchanged as a rollback artifact; the evaluated Gemini index is the default.
+# Override with RAG_COLLECTION in .env to roll back without touching either index.
+ACTIVE_RAG_COLLECTION = os.getenv("RAG_COLLECTION", "olist_knowledge_gemini_v1")
+
 
 @dataclass(frozen=True)
 class DatabaseSettings:
@@ -80,7 +85,7 @@ class LLMSettings:
 
     @classmethod
     def from_env(cls) -> LLMSettings:
-        provider = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
+        provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
         prefix = provider.upper()
         return cls(
             provider=provider,
@@ -96,8 +101,9 @@ class EmbeddingSettings:
 
     Reads EMBEDDING_PROVIDER and then <PROVIDER>_EMBEDDING_MODEL. The API key and
     base URL fall back to the shared <PROVIDER>_API_KEY / <PROVIDER>_BASE_URL so a
-    single OpenRouter key serves both chat and embeddings. A dedicated
-    <PROVIDER>_EMBEDDING_API_KEY / _EMBEDDING_BASE_URL can override them.
+    single Groq key for LLM generation is separate from the Gemini embedding key.
+    A dedicated <PROVIDER>_EMBEDDING_API_KEY / _EMBEDDING_BASE_URL can override
+    the shared <PROVIDER>_API_KEY / _BASE_URL for embeddings.
 
     The model is used verbatim; nothing here silently substitutes another model.
     The API key is never logged or serialized.
@@ -110,7 +116,7 @@ class EmbeddingSettings:
 
     @classmethod
     def from_env(cls) -> EmbeddingSettings:
-        provider = os.getenv("EMBEDDING_PROVIDER", "openrouter").strip().lower()
+        provider = os.getenv("EMBEDDING_PROVIDER", "gemini").strip().lower()
         prefix = provider.upper()
         api_key = (
             os.getenv(f"{prefix}_EMBEDDING_API_KEY")

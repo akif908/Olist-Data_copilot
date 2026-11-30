@@ -84,10 +84,111 @@ results are never logged.
 - `tests/test_executor_live.py` — 12 live integration tests.
 - `tests/test_security_review.py` — 27 focused review tests (23 offline + 4 live).
 
-```
-python -m pytest -q -m "not live"                 # 251 passed, 54 deselected
-python -m pytest tests/test_db_permissions_live.py tests/test_executor_live.py \
-                 tests/test_security_review.py -q -m live   # 44 passed
-```
-
 No PostgreSQL privileges, application data, or role configuration were modified.
+
+---
+
+# Phase 5 Step 6 — End-to-end pipeline integration
+
+## Components
+
+- `app/agent/pipeline.py` — `run_pipeline()` composes the complete path in one
+  place: question → RAG retrieval (optional) → SQL generation → SQL validation
+  → safe read-only execution → result formatting → audit events. Returns a
+  frozen `PipelineResult` with `status ∈ {ok, unsupported, rejected, error}`.
+  `format_result()` renders a human-readable report; error messages are already
+  sanitized.
+- `scripts/ask.py` — CLI front end over `run_pipeline`/`format_result`. The
+  Phase 3 dev-only `--execute` path (admin `get_connection()` with manual
+  `read_only=True`) was **removed**; generated SQL now reaches the database
+  only through the safe executor. `--rag`/`--k`/`--max-rows`/`--list-models`
+  unchanged in behavior.
+
+## Security semantics of the integrated path
+
+- **Validation is never bypassed.** The pipeline validates generated SQL
+  before execution AND the executor re-validates even on this already-validated
+  path (defense in depth). A rejected query is returned with status
+  `rejected` and is never executed.
+- **The admin connection is structurally excluded.** `pipeline.py` never
+  imports any connection helper; execution goes only through
+  `execute_sql()` → `get_readonly_connection(read_only=True)` as `copilot_ro`.
+  Verified offline by `test_pipeline_module_never_imports_admin_connection`
+  and `test_cli_module_has_no_admin_connection_or_raw_generator`.
+- **Fail-closed everywhere.** Retrieval failure → `retrieval_unavailable`
+  (LLM never called). LLM failure → `llm_error`. Invalid generation output →
+  `generation_failed`. No retry with weaker restrictions anywhere; executor
+  errors are surfaced once, sanitized.
+- **Unsupported questions are reported honestly** (status `unsupported`,
+  reason included, nothing executed) instead of guessed.
+- **Audit coverage per stage** via `audit.audit_generation()` (new event type
+  `generation`): ok / unsupported / error with sanitized messages, plus the
+  executor's `execution` events and validator `validation` events. Question
+  text is never written to the audit sink; result values are never logged.
+- **Failure responses expose sanitized messages only** — no secrets, no raw
+  database errors, no customer data.
+
+## Known limitations (documented, not hidden)
+
+- **Generator light guard (L1) rejects CTE-shaped SQL.** The Phase 3 guard
+  requires the SQL root to start with `SELECT`, so a legitimate
+  `WITH … SELECT` answer fails closed at generation (`generation_failed`).
+  No verified example in the knowledge base starts with `WITH`; the L2
+  validator itself supports CTEs. Candidate for relaxation in Phase 6.
+- **Audit sink remains configurable, not guaranteed-persistent** (see Step 5
+  section 1) — the pipeline emits events; production storage, retention and
+  tamper protection are separate deployment concerns.
+- **Pattern-based sanitization cannot guarantee removal of every possible
+  secret representation** (Step 5 section 3). Raw SQL, results, and
+  unrestricted tracebacks are never logged.
+- **A passing test suite does not prove comprehensive security.** The live
+  suite demonstrates the integrated path preserves Steps 1–5 guarantees under
+  the tested scenarios only.
+- **Provider migration complete (user-approved)**: OpenRouter is replaced by
+  Groq for LLM generation only (`openai/gpt-oss-120b`) and Gemini for embeddings
+  only (`gemini-embedding-001`, 768 dimensions). The SQL security controls are
+  unchanged: L1/L2 validation, the dedicated `copilot_ro` role, the safe
+  executor, the audit logger, and the fail-closed pipeline are untouched. No
+  local embeddings or automatic provider fallback are permitted. The original
+  `olist_knowledge` index is preserved unchanged as a rollback artifact; the
+  evaluated `olist_knowledge_gemini_v1` collection is now the default via
+  `RAG_COLLECTION` in `.env` (see `docs/rag.md`).
+- **Groq rate-limit handling**: the free plan is limited to 30 RPM, 1K RPD, 8K
+  TPM and 200K TPD for gpt-oss models. `GroqService` retries transient `429`,
+  `5xx` and transport errors with exponential backoff (max 60s) and honours
+  `Retry-After`; non-retryable 4xx fail fast. A `429` that exhausts retries is
+  surfaced as a sanitized `llm_error`. In the live suite, an `llm_error` is
+  reported as **BLOCKED (skipped)**, never a false pass; all other outcomes are
+  genuine results and remain FAIL. Mocked tests cover 429 retry, `Retry-After`
+  (including the 60s cap) and sanitized errors (`tests/test_groq.py`).
+  Historical note: the old OpenRouter free tier returned HTTP 410 (embedding
+  model end-of-life, 2026-11-23) and intermittent 429 before the migration.
+
+## Tests
+
+- `tests/test_pipeline.py` — 21 offline end-to-end tests (faked LLM/retriever/
+  executor; real validator, allowlist, pipeline logic): ok path, unsupported,
+  DML rejected at generation layer, adversarial SQL rejected by validator and
+  never executed, fabricated tables, LLM failure sanitization, malformed model
+  output, retrieval failure fail-closed, no-retry on execution error,
+  `max_rows` validation, formatting for every status, admin-connection exclusion.
+- `tests/test_ask_cli.py` — 4 offline CLI wiring tests (safe executor used,
+  unsupported never executed, sanitized error printing, no admin import).
+- `tests/test_pipeline_live.py` — 11 live tests (normal questions compared
+  against `verified_results.json`, unsupported honesty, injection / pg_sleep /
+  fabricated-column through the real model, audit coverage for success and
+  failure, and a data-unchanged check). Includes a real RAG retrieval path using
+  the Gemini collection.
+
+**Verified cutover results (2026-11-30, Groq + Gemini):**
+
+```
+python -m pytest tests --ignore=tests/test_rag_live.py \
+    --ignore=tests/test_pipeline_live.py -q     # 352 passed
+python -m scripts.verify_rag_persistence        # PASSED (31 chunks, gemini-embedding-001)
+python -m pytest tests/test_rag_live.py -m live -q  # 3 passed
+python -m pytest tests/test_pipeline_live.py -m live -q  # 11 passed
+python -m pytest tests/test_executor_live.py \
+    tests/test_db_permissions_live.py \
+    tests/test_sql_generation_live.py -q        # 47 passed
+```

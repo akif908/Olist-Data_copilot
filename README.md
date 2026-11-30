@@ -23,9 +23,9 @@ Plotly · Pytest · Docker
 | 2 | Database metadata & business knowledge | Complete — 66/66 tests passing |
 | 3 | LLM integration & SQL generation | Complete — 92/92 tests passing |
 | 4 | RAG integration | Complete — 123/123 offline tests passing |
-| 5 | SQL validation & safe execution | Planned |
+| 5 | SQL validation & safe execution | Complete — safe executor, `copilot_ro`, audited |
 | 6 | SQL error handling & correction | Planned |
-| 7 | Result analysis & visualization | Planned |
+| 7 | Result analysis & visualization | Complete — 34/34 offline tests passing |
 | 8 | Evaluation & benchmarking | Planned |
 | 9 | Streamlit frontend | Planned |
 | 10 | Testing, deployment & documentation | Planned |
@@ -130,6 +130,23 @@ python -m scripts.evaluate_retrieval                 # OpenRouter vs local basel
 - **Evaluation:** 16 manually verified, paraphrased Olist questions; Recall@K,
   Hit@K and MRR. See `docs/rag_evaluation.md`.
 
+## Results and visualization (Phase 7)
+
+Successful query results can be rendered as formatted tables (BRL, percent,
+date, explicit NULLs), with KPI extraction, summary statistics and a grounded
+analytical summary. A conservative rule engine recommends bar, line, pie, area
+or scatter charts and emits validated Plotly-compatible JSON specs; unsuitable
+or empty results fall back to the table with an explicit reason. The CLI output
+is unchanged unless `--analysis` is requested:
+
+```powershell
+python -m scripts.ask "Top five categories by revenue?" --rag --analysis
+python -m scripts.ask "Show order counts month by month" --analysis --table-style markdown
+```
+
+No plotting library is needed for this layer — the Phase 9 UI renders the specs.
+See `docs/results_visualization.md`.
+
 ## Repository structure
 
 ```
@@ -153,3 +170,4 @@ chroma_db/      Persisted RAG vector index (generated, not committed)
 - `docs/sql_examples.md` — verified SQL example library with real outputs (Phase 2)
 - `docs/rag.md` — RAG architecture, embedding providers and design decisions (Phase 4)
 - `docs/rag_evaluation.md` — retrieval evaluation and provider comparison (Phase 4)
+- `docs/results_visualization.md` — tables, KPIs, summaries, chart specs and fallback (Phase 7)

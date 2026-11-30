@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import argparse
 
-from app.rag.ingestion import CHROMA_DIR, COLLECTION_NAME
+from app.config import ACTIVE_RAG_COLLECTION
+from app.rag.ingestion import CHROMA_DIR
 from app.rag.retriever import RetrievalError, Retriever
 
 # question -> a source label that MUST appear in the top-k results
@@ -26,7 +27,7 @@ EXPECTATIONS = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--collection", default=COLLECTION_NAME)
+    parser.add_argument("--collection", default=ACTIVE_RAG_COLLECTION)
     parser.add_argument("--persist-dir", default=str(CHROMA_DIR))
     parser.add_argument("--k", type=int, default=5)
     args = parser.parse_args()

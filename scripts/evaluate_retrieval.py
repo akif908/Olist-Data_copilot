@@ -8,13 +8,13 @@ against each configured embedding provider, computing:
 * MRR      — mean reciprocal rank of the first relevant chunk
 
 Each provider is ingested into its OWN eval collection (no silent model switch),
-so OpenRouter and the local sentence-transformer baseline are compared fairly on
-identical chunks and questions. Results are written to docs/rag_evaluation.md.
+so results on identical chunks and questions are comparable. The active provider
+is Gemini; OpenRouter and local embeddings are not available (no fallback).
 
 Usage:
     python -m scripts.evaluate_retrieval
-    python -m scripts.evaluate_retrieval --providers openrouter
-    python -m scripts.evaluate_retrieval --providers openrouter,local --k 1,3,5
+    python -m scripts.evaluate_retrieval --providers gemini --k 1,3,5
+    python -m scripts.evaluate_retrieval --persist-dir /tmp/eval --out docs/gemini_eval.md
 """
 from __future__ import annotations
 
@@ -33,11 +33,9 @@ REPORT_PATH = PROJECT_ROOT / "docs" / "rag_evaluation.md"
 
 
 def _settings_for(provider: str, base: EmbeddingSettings) -> EmbeddingSettings:
-    if provider == base.provider:
-        return base
-    # Switching provider: clear the model so the factory uses that provider's
-    # default (never reuse another provider's model id).
-    return EmbeddingSettings(provider=provider, api_key=base.api_key, model="", base_url="")
+    if provider != "gemini":
+        raise ValueError("Only Gemini embeddings are supported (no fallback)")
+    return base
 
 
 def evaluate_provider(
@@ -137,20 +135,20 @@ def write_report(results: list[dict], k_values: list[int], path: Path) -> None:
     lines.append("")
     lines.append("- Recall@K rewards retrieving ALL relevant chunks; Hit@K rewards "
                  "finding at least one. MRR rewards ranking a relevant chunk first.")
-    lines.append("- The local baseline (`all-MiniLM-L6-v2`, 384-dim) is optional and "
-                 "requires `pip install -r requirements-baseline.txt`; it is used only "
-                 "for comparison, never as a silent fallback in production.")
     lines.append("- Retrieval quality is necessary but not sufficient: Phase 5+ still "
                  "validates and safely executes the generated SQL.")
+    lines.append("- OpenRouter and local baseline rows in historical reports were "
+                 "measured before the provider migration; they are not Gemini results.")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--providers", default="openrouter,local",
-                        help="comma-separated: openrouter,local")
+    parser.add_argument("--providers", default="gemini",
+                        help="comma-separated (only gemini is supported)")
     parser.add_argument("--k", default="1,3,5", help="comma-separated K values")
-    parser.add_argument("--persist-dir", default=str(CHROMA_DIR))
+    parser.add_argument("--persist-dir", default=str(CHROMA_DIR),
+                        help="use a temp dir for additive evaluation runs")
     parser.add_argument("--eval", default=str(EVAL_PATH))
     parser.add_argument("--out", default=str(REPORT_PATH))
     args = parser.parse_args()

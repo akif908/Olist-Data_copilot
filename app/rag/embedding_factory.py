@@ -1,36 +1,29 @@
 """Create the configured embedding service.
 
-The single place that knows which embedding providers exist. To add a provider:
-implement EmbeddingService, then register it here. The configured model is used
-verbatim — there is no silent fallback to a different model.
+Gemini is the only supported hosted embedding provider. OpenRouter and local
+embeddings are intentionally rejected: there is no provider fallback and no
+local-model path. The configured model is used verbatim.
 """
 from __future__ import annotations
 
 from app.config import EmbeddingSettings
-from app.rag.embeddings import (
+from app.rag.embeddings import EmbeddingError, EmbeddingService
+from app.rag.gemini import (
     DEFAULT_BASE_URL,
-    DEFAULT_EMBEDDING_MODEL,
-    DEFAULT_LOCAL_MODEL,
-    EmbeddingError,
-    EmbeddingService,
-    LocalSentenceTransformerEmbedding,
-    OpenRouterEmbeddingService,
+    DEFAULT_MODEL,
+    GeminiEmbeddingService,
 )
 
 
 def create_embedding_service(settings: EmbeddingSettings | None = None) -> EmbeddingService:
     settings = settings or EmbeddingSettings.from_env()
-    provider = settings.provider
-    if provider == "openrouter":
-        return OpenRouterEmbeddingService(
+    if settings.provider == "gemini":
+        return GeminiEmbeddingService(
             api_key=settings.api_key,
-            model=settings.model or DEFAULT_EMBEDDING_MODEL,
+            model=settings.model or DEFAULT_MODEL,
             base_url=settings.base_url or DEFAULT_BASE_URL,
         )
-    if provider in {"local", "sentence-transformers", "sentence_transformers"}:
-        return LocalSentenceTransformerEmbedding(
-            model_name=settings.model or DEFAULT_LOCAL_MODEL,
-        )
     raise EmbeddingError(
-        f"Unsupported EMBEDDING_PROVIDER '{provider}'. Supported: openrouter, local."
+        f"Unsupported EMBEDDING_PROVIDER '{settings.provider}'. "
+        "Supported: gemini. OpenRouter/local embeddings are not used; no fallback."
     )
