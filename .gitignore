@@ -18,3 +18,6 @@ chroma_db/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# OpenChamber browser-capture artifacts
+.openchamber/

@@ -27,7 +27,7 @@ Plotly · Pytest · Docker
 | 6 | SQL error handling & correction | Planned |
 | 7 | Result analysis & visualization | Complete — 34/34 offline tests passing |
 | 8 | Evaluation & benchmarking | Planned |
-| 9 | Streamlit frontend | Planned |
+| 9 | Streamlit frontend & dashboard | Complete — offline AppTest suite, verified baseline |
 | 10 | Testing, deployment & documentation | Planned |
 
 ## Setup (Phase 1)
@@ -147,16 +147,35 @@ python -m scripts.ask "Show order counts month by month" --analysis --table-styl
 No plotting library is needed for this layer — the Phase 9 UI renders the specs.
 See `docs/results_visualization.md`.
 
+## Streamlit dashboard (Phase 9)
+
+The dashboard is a thin presentation layer over the unchanged backend pipeline.
+
+```powershell
+python -m pip install -r requirements-ui.txt
+streamlit run streamlit_app.py
+```
+
+It provides a chat interface, generated-SQL inspection, interactive result
+tables, KPI cards, Plotly charts, RAG source transparency, query history and
+sanitized error handling. The first render uses verified reference outputs from
+`knowledge_base/` (no API calls); live answers update the dashboard. Configuration,
+Docker deployment and testing details: `docs/streamlit_app.md`.
+
 ## Repository structure
 
 ```
-app/            Application code (config, database, agent, llm, rag)
+app/            Application code (config, database, agent, llm, rag, ui)
+streamlit_app.py  Dashboard entry point
+.streamlit/     Dashboard theme/server configuration
+requirements-ui.txt  Dashboard dependencies (includes the backend requirements)
+Dockerfile      Deployment image for the dashboard
 data/           Raw Olist CSVs (not committed)
 db/             SQL DDL and database setup scripts
 knowledge_base/ Schema docs, business glossary, verified SQL examples, eval set
 scripts/        Data inspection, import, knowledge-base, RAG and eval utilities
-docs/           Inspection report, schema, metadata, glossary, RAG, architecture
-tests/          Pytest suite
+docs/           Inspection report, schema, metadata, glossary, RAG, UI, architecture
+tests/          Pytest suite (includes offline dashboard tests)
 chroma_db/      Persisted RAG vector index (generated, not committed)
 ```
 
@@ -171,3 +190,4 @@ chroma_db/      Persisted RAG vector index (generated, not committed)
 - `docs/rag.md` — RAG architecture, embedding providers and design decisions (Phase 4)
 - `docs/rag_evaluation.md` — retrieval evaluation and provider comparison (Phase 4)
 - `docs/results_visualization.md` — tables, KPIs, summaries, chart specs and fallback (Phase 7)
+- `docs/streamlit_app.md` — dashboard features, configuration, Docker deployment and tests (Phase 9)

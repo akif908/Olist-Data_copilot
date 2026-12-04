@@ -1,0 +1,20 @@
+[theme]
+base = "dark"
+primaryColor = "#A855F7"
+backgroundColor = "#0B0B10"
+secondaryBackgroundColor = "#17171F"
+textColor = "#E7E7EE"
+font = "sans serif"
+# Streamlit adds its header height on top of this value, so the dashboard
+# title and rail icon always clear the sticky top bar.
+paddingTop = "1.5rem"
+
+[server]
+port = 8501
+headless = true
+runOnSave = false
+fileWatcherType = "auto"
+
+[browser]
+gatherUsageStats = false
+serverAddress = "localhost"

@@ -1,0 +1,5 @@
+# Streamlit dashboard — installs the stable backend dependencies as well.
+-r requirements.txt
+
+streamlit>=1.60,<2
+plotly>=5.20,<7
