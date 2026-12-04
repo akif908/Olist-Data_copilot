@@ -625,9 +625,12 @@ def _process_question(question: str) -> None:
         )
     result = response.result
 
+    # Keep the latest answer inspectable for every status, not just success:
+    # unsupported / rejected / error answers still carry SQL and RAG provenance.
+    st.session_state.active_result = result
+    st.session_state.active_analysis = response.analysis
+
     if result.status == "ok":
-        st.session_state.active_result = result
-        st.session_state.active_analysis = response.analysis
         answer = (
             f"**Verified result** · {result.row_count} row(s) · "
             f"{result.duration_ms:.0f} ms" if result.duration_ms is not None
@@ -638,19 +641,32 @@ def _process_question(question: str) -> None:
         if result.sql:
             sql_preview = result.sql if len(result.sql) <= 500 else result.sql[:500] + " …"
             answer += f"\n\n```sql\n{sql_preview}\n```"
-        if result.retrieval_sources:
-            answer += f"\n\n🎯 {len(result.retrieval_sources)} knowledge sources retrieved."
         answer += "\n\nDashboard updated with this result."
     elif result.status == "unsupported":
         answer = (
             "**Not answerable from this database.** "
             + html.escape(result.unsupported_reason or "No supported metric was found.")
+            + "\n\nNo SQL was generated or executed — the copilot refuses to guess "
+            "a value the data cannot support."
         )
     else:
         answer = (
             f"**{result.status.upper()}** "
             f"[{html.escape(result.error_code or 'error')}] "
             + html.escape(result.error_message or "The query was not executed.")
+        )
+
+    if result.retrieval_sources:
+        preview = ", ".join(
+            f"`{html.escape(source)}`" for source in result.retrieval_sources[:4]
+        )
+        extra = (
+            f" (+{len(result.retrieval_sources) - 4} more)"
+            if len(result.retrieval_sources) > 4 else ""
+        )
+        answer += (
+            f"\n\n🎯 {len(result.retrieval_sources)} knowledge sources retrieved: "
+            f"{preview}{extra}\n\nOpen **Results → RAG sources** for the full verified text."
         )
 
     st.session_state.messages.append(
