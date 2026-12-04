@@ -183,7 +183,7 @@ erDiagram
     products ||--o{ order_items : product_id
     orders ||--o{ order_payments : order_id
     orders ||--o{ order_reviews : order_id
-    product_category_translation ||..o{ products : category name (no FK)
+    product_category_translation ||..o{ products : "category name (no FK)"
 ```
 
 Design notes: money is `numeric(10,2)`; timestamps have no time zone; source
